@@ -4,7 +4,7 @@ import serial
 import glob
 import cv2
 import numpy as np
-from flask import Flask, render_template, Response
+from flask import Flask, render_template, Response, jsonify
 from flask_socketio import SocketIO
 
 # Import Picamera2 for Camera Module 3
@@ -27,6 +27,13 @@ except Exception as e:
 
 app = Flask(__name__)
 socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
+    return response
 
 # --- Helper: Get Raspberry Pi CPU Temperature ---
 def get_cpu_temp():
@@ -146,8 +153,28 @@ def index():
 
 @app.route('/video_feed')
 def video_feed():
+    if not picam2:
+        return Response("Camera unavailable", status=503)
     return Response(generate_camera_frames(),
                     mimetype='multipart/x-mixed-replace; boundary=frame')
+
+@app.route('/api/status')
+def api_status():
+    return jsonify({
+        'ok': True,
+        'esp32': bool(ser and ser.is_open),
+        'camera': bool(picam2),
+        'yolo': bool(yolo_available),
+        'cpu_temp': get_cpu_temp(),
+    })
+
+@socketio.on('connect')
+def handle_connect():
+    socketio.emit('robot_info', {
+        'esp32': bool(ser and ser.is_open),
+        'camera': bool(picam2),
+        'yolo': bool(yolo_available),
+    })
 
 def send_command(cmd_char):
     global ser

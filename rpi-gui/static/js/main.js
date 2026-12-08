@@ -88,32 +88,235 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ------------------------------------------------------------ caméra
   const img = $('#camera-feed');
+  let activeCamUrl = null;
   function setCamera(on) {
-    if (on && img.dataset.src && S.mode === 'robot') {
+    if (on && S.mode === 'robot') {
       if (document.readyState !== 'complete') {      // flux MJPEG infini : on attend la fin du chargement de la page
         window.addEventListener('load', () => setCamera(S.mode === 'robot'), { once: true });
         return;
       }
-      if (!img.getAttribute('src')) {
+      const feedUrl = R.getVideoUrl();
+      if (!img.getAttribute('src') || activeCamUrl !== feedUrl) {
+        activeCamUrl = feedUrl;
         img.onerror = () => { S.camera = 'off'; updateStatus(); camModule.classList.add('is-off'); };
         img.onload = () => { S.camera = 'live'; updateStatus(); camModule.classList.remove('is-off'); };
-        img.src = img.dataset.src;
+        img.src = feedUrl + '?t=' + Date.now();
         S.camera = 'wait';
       }
       camModule.classList.remove('is-off');
     } else {
+      activeCamUrl = null;
       img.removeAttribute('src');
       S.camera = 'off';
       camModule.classList.add('is-off');
     }
   }
 
+  // ------------------------------------------------------------ connexion RPi (popover + réglages)
+  const connPopover = $('#conn-popover');
+  const chipLink = $('#chip-link');
+  const urlInputs = [$('#pop-rpi-url'), $('#set-rpi-url')];
+  const userInputs = [$('#pop-ssh-user'), $('#set-ssh-user')];
+  const passInputs = [$('#pop-ssh-pass'), $('#set-ssh-pass')];
+
+  function displayTarget() {
+    return S.bridgeAvailable ? S.rpiHost : S.serverUrl;
+  }
+  function syncInputs() {
+    const target = displayTarget();
+    urlInputs.forEach(inp => { if (inp && document.activeElement !== inp) inp.value = target; });
+    userInputs.forEach(inp => { if (inp && document.activeElement !== inp) inp.value = R.getSshUser(); });
+  }
+  function mirrorPair(inputs) {
+    inputs.forEach(inp => {
+      if (!inp) return;
+      inp.addEventListener('input', () => {
+        inputs.forEach(other => { if (other && other !== inp) other.value = inp.value; });
+      });
+    });
+  }
+  mirrorPair(urlInputs);
+  mirrorPair(userInputs);
+  mirrorPair(passInputs);
+
+  function setPopover(open) {
+    connPopover.hidden = !open;
+    chipLink.setAttribute('aria-expanded', String(open));
+    if (open) {
+      syncInputs();
+      if (S.needPassword && S.bridgeAvailable && $('#pop-ssh-pass')) {
+        $('#pop-ssh-pass').focus();
+      } else {
+        $('#pop-rpi-url').focus();
+      }
+    }
+  }
+  chipLink.addEventListener('click', e => { e.stopPropagation(); setPopover(connPopover.hidden); });
+  $('#pop-close').addEventListener('click', () => setPopover(false));
+  document.addEventListener('click', e => {
+    if (!connPopover.hidden && !connPopover.contains(e.target) && !chipLink.contains(e.target)) {
+      setPopover(false);
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !connPopover.hidden) setPopover(false);
+  });
+
+  function readCreds(prefix) {
+    const uEl = $('#' + prefix + '-ssh-user');
+    const pEl = $('#' + prefix + '-ssh-pass');
+    return {
+      user: uEl ? uEl.value.trim() : R.getSshUser(),
+      password: pEl ? pEl.value : '',
+    };
+  }
+
+  async function doConnect(targetRaw, prefix) {
+    const target = S.bridgeAvailable ? R.extractHost(targetRaw) : R.normalizeUrl(targetRaw);
+    urlInputs.forEach(inp => { if (inp) inp.value = target; });
+    toast('Connexion Wi-Fi à ' + target + '…');
+    const res = await R.connect(target, true, readCreds(prefix || 'pop'));
+    if (res && res.ok) {
+      setPopover(false);
+      toast('Connecté à la Raspberry Pi !');
+    } else if (res && res.need_password) {
+      toast('Mot de passe SSH de la RPi requis');
+      if (prefix !== 'set') {
+        setPopover(true);
+        const pw = $('#pop-ssh-pass');
+        if (pw) { pw.focus(); pw.select(); }
+      } else {
+        const pw = $('#set-ssh-pass');
+        if (pw) { pw.focus(); pw.select(); }
+      }
+    } else if (res && res.error) {
+      toast(res.error);
+    }
+  }
+
+  function handleConnSubmit(prefix) {
+    if (S.connected) {
+      R.disconnect();
+      toast('Déconnecté de la Raspberry Pi');
+    } else {
+      const inp = $('#' + prefix + '-rpi-url');
+      doConnect(inp ? inp.value : displayTarget(), prefix);
+    }
+  }
+  $('#pop-conn-form').addEventListener('submit', e => { e.preventDefault(); handleConnSubmit('pop'); });
+  $('#set-conn-form').addEventListener('submit', e => { e.preventDefault(); handleConnSubmit('set'); });
+
+  function renderScanResults(hosts) {
+    $$('[data-scan-results]').forEach(box => {
+      box.innerHTML = '';
+      if (!hosts.length) {
+        box.hidden = false;
+        box.innerHTML = '<span class="found-empty">Aucune Raspberry Pi détectée sur ce Wi-Fi.</span>';
+        return;
+      }
+      box.hidden = false;
+      hosts.forEach(h => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'found-btn';
+        btn.dataset.foundHost = h.host;
+        const tags = [];
+        if (h.app) tags.push('<span class="found-tag tag-app">app.py</span>');
+        if (h.ssh) tags.push('<span class="found-tag tag-ssh">SSH</span>');
+        btn.innerHTML = '<span></span><span class="found-tags">' + tags.join('') + '</span>';
+        btn.firstChild.textContent = h.label || h.host;
+        box.appendChild(btn);
+      });
+    });
+  }
+
+  $$('[data-scan-results]').forEach(box => box.addEventListener('click', e => {
+    const b = e.target.closest('[data-found-host]'); if (!b) return;
+    const prefix = box.closest('#conn-popover') ? 'pop' : 'set';
+    doConnect(b.dataset.foundHost, prefix);
+  }));
+
+  let scanning = false;
+  async function runWifiScan() {
+    if (scanning || !S.bridgeAvailable) return;
+    scanning = true;
+    $$('[data-scan]').forEach(b => { b.disabled = true; b.textContent = 'Scan…'; });
+    try {
+      const hosts = await R.scanWifi();
+      renderScanResults(hosts);
+      if (hosts.length) {
+        toast(hosts.length + ' appareil(s) trouvé(s) sur le Wi-Fi');
+      } else {
+        toast('Aucune Raspberry Pi trouvée — vérifiez le Wi-Fi');
+      }
+    } finally {
+      scanning = false;
+      $$('[data-scan]').forEach(b => { b.disabled = false; b.textContent = 'Scanner Wi-Fi'; });
+    }
+  }
+
+  $$('[data-presets]').forEach(box => box.addEventListener('click', e => {
+    const scanBtn = e.target.closest('[data-scan]');
+    if (scanBtn) { runWifiScan(); return; }
+    const b = e.target.closest('[data-url]'); if (!b) return;
+    const prefix = box.closest('#conn-popover') ? 'pop' : 'set';
+    doConnect(b.dataset.url, prefix);
+  }));
+
+  $('#banner-connect').addEventListener('click', () => {
+    doConnect(displayTarget(), 'pop');
+  });
+  $('#banner-config').addEventListener('click', e => { e.stopPropagation(); setPopover(true); });
+  syncInputs();
+
   // ------------------------------------------------------------ statut
   function updateStatus() {
     const robot = S.mode === 'robot';
-    const link = $('#chip-link');
-    link.dataset.state = robot ? 'ok' : (R.opts.forceDemo ? 'idle' : 'warn');
-    $('#st-link').textContent = robot ? 'Robot' : 'Démo';
+    const target = displayTarget();
+    const connState = R.opts.forceDemo ? 'idle' : (S.connected ? 'connected' : S.connState === 'connecting' ? 'warn' : 'err');
+    const connLabel = R.opts.forceDemo ? 'Démo' : (S.connected ? 'Connecté' : S.connState === 'connecting' ? 'Connexion…' : 'Déconnecté');
+    const connLong = R.opts.forceDemo
+      ? 'Mode démo forcé'
+      : (S.connected ? 'Connecté · ' + target : S.connState === 'connecting' ? 'Connexion à ' + target + '…' : 'Déconnecté · ' + target);
+
+    document.body.dataset.bridge = S.bridgeAvailable ? '1' : '0';
+    chipLink.dataset.state = connState;
+    $('#st-link').textContent = connLabel;
+    chipLink.title = connLong + ' (cliquer pour gérer la connexion)';
+
+    ['pop', 'set'].forEach(p => {
+      const st = $('#' + p + '-status');
+      if (st) st.dataset.state = connState;
+      const txt = $('#' + p + '-status-text');
+      if (txt) txt.textContent = connLong;
+      const btn = $('#' + p + '-conn-btn');
+      if (btn) {
+        btn.dataset.connected = String(S.connected);
+        btn.textContent = S.connected ? 'Déconnecter' : (S.connState === 'connecting' ? 'Connexion…' : 'Connecter');
+      }
+      const pw = $('#' + p + '-ssh-pass');
+      if (pw) pw.classList.toggle('is-required', !!S.needPassword && !S.connected);
+    });
+
+    let metaText = '';
+    if (S.connected) {
+      const info = S.robotInfo;
+      const parts = [S.transport || 'Wi-Fi'];
+      if (info) {
+        parts.push('ESP32 : ' + (info.esp32 ? ('OK' + (info.port ? ' ' + info.port : '')) : 'dry-run'));
+        parts.push('Caméra : ' + (info.camera ? 'OK' : 'off'));
+      }
+      metaText = parts.join(' · ');
+    } else if (S.lastError) {
+      metaText = S.lastError;
+    }
+    ['#pop-meta', '#set-meta'].forEach(sel => {
+      const el = $(sel);
+      if (el) {
+        el.textContent = metaText;
+        el.dataset.state = S.connected ? 'ok' : (S.lastError ? 'err' : '');
+      }
+    });
 
     const b = S.battery;
     $('#st-batt').textContent = b == null ? '—' : Math.round(b) + ' %';
@@ -128,10 +331,20 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#chip-cam').dataset.state = S.camera === 'live' ? 'ok' : S.camera === 'wait' ? 'warn' : 'idle';
 
     $('#mode-banner').hidden = robot;
+    const bannerPill = $('#banner-pill');
+    if (bannerPill) {
+      bannerPill.textContent = R.opts.forceDemo ? 'Démo' : (S.connState === 'connecting' ? 'Connexion' : 'Hors ligne');
+      bannerPill.dataset.state = R.opts.forceDemo ? 'demo' : 'err';
+    }
+    const bannerUrl = $('#banner-url');
+    if (bannerUrl) bannerUrl.textContent = target;
+
     document.body.dataset.mode = S.mode;
     $('#sensor-src').textContent = 'source : ' + (robot ? (S.telemetry ? 'télémétrie robot' : 'odométrie estimée') : 'simulateur');
-    $('#kv-mode').textContent = robot ? 'Robot réel (Socket.IO → USB série → ESP32)' : 'Démo (simulateur local)';
-    $('#kv-transport').textContent = robot ? 'Socket.IO / ' + (S.transport || 'websocket') : '—';
+    $('#kv-rpi').textContent = target;
+    $('#kv-status').textContent = connLabel;
+    $('#kv-mode').textContent = robot ? 'Robot réel (Wi-Fi → RPi → ESP32)' : 'Démo (simulateur local)';
+    $('#kv-transport').textContent = robot ? (S.transport || 'Wi-Fi') : '—';
   }
   R.on('status', updateStatus);
   R.on('mode', m => {

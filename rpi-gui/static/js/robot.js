@@ -62,9 +62,58 @@
   function on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); }
   function emit(ev, data) { (listeners[ev] || []).forEach(fn => { try { fn(data); } catch (e) { console.error(e); } }); }
 
+  const DEFAULT_RPI_HOST = '10.42.0.1';
+  const DEFAULT_RPI_URL = 'http://10.42.0.1:5000';
+  const isLocalClient = (
+    location.protocol === 'file:' ||
+    location.hostname === 'localhost' ||
+    location.hostname === '127.0.0.1' ||
+    location.hostname === '[::1]' ||
+    location.hostname === ''
+  );
+
+  function extractHost(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return DEFAULT_RPI_HOST;
+    s = s.replace(/^https?:\/\//i, '').split('/')[0];
+    return s.replace(/:\d+$/, '') || DEFAULT_RPI_HOST;
+  }
+
+  function normalizeUrl(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return DEFAULT_RPI_URL;
+    const hasProto = /^https?:\/\//i.test(s);
+    const withProto = hasProto ? s : 'http://' + s;
+    try {
+      const u = new URL(withProto);
+      const hostPart = s.replace(/^https?:\/\//i, '').split('/')[0];
+      const hasPort = /:\d+$/.test(hostPart);
+      if (!hasPort && !u.port && u.protocol === 'http:') u.port = '5000';
+      return u.origin;
+    } catch (e) {
+      return withProto.replace(/\/+$/, '');
+    }
+  }
+
+  let serverUrl = normalizeUrl(
+    store.get('serverUrl', isLocalClient ? DEFAULT_RPI_URL : location.origin)
+  );
+  let rpiHost = store.get('rpiHost', extractHost(serverUrl));
+  let sshUser = store.get('sshUser', 'pi');
+  let sshPass = '';          // jamais persisté dans localStorage (mémoire session uniquement)
+
   const state = {
     mode: 'demo',          // 'robot' | 'demo'
     connected: false,
+    connState: 'disconnected', // 'disconnected' | 'connecting' | 'connected'
+    bridgeAvailable: false,
+    linkKind: null,        // 'bridge' | 'socket' | null
+    serverUrl: serverUrl,
+    rpiHost: rpiHost,
+    sshUser: sshUser,
+    lastError: null,
+    needPassword: false,
+    robotInfo: null,
     transport: '—',
     cpu: null,
     battery: null,         // %
@@ -88,29 +137,145 @@
   const opts = Object.assign({ forceDemo: false, haptic: true, speech: true }, store.get('opts', {}));
 
   let socket = null;
+  let evtSource = null;
+  let manualDisconnect = false;
+  let loggedConnectErr = false;
 
-  // ---------- Socket.IO ----------
-  function connect() {
-    if (opts.forceDemo || typeof window.io !== 'function' || location.protocol === 'file:') {
-      setMode('demo'); return;
-    }
+  function teardownSocket() {
+    if (!socket) return;
     try {
-      socket = window.io({ reconnection: true, timeout: 4000, transports: ['websocket', 'polling'] });
-    } catch (e) { setMode('demo'); return; }
+      socket.removeAllListeners();
+      socket.disconnect();
+    } catch (e) { /* rien */ }
+    socket = null;
+  }
+
+  function teardownSSE() {
+    if (!evtSource) return;
+    try { evtSource.close(); } catch (e) { /* rien */ }
+    evtSource = null;
+  }
+
+  function openBridgeSSE() {
+    teardownSSE();
+    if (typeof window.EventSource !== 'function') return;
+    evtSource = new EventSource('/api/bridge/events');
+    evtSource.addEventListener('cpu_temp', e => {
+      try {
+        const d = JSON.parse(e.data);
+        state.cpu = d && typeof d.temp === 'number' ? d.temp : null;
+        emit('status');
+      } catch (_) { /* rien */ }
+    });
+    evtSource.addEventListener('log', e => {
+      try {
+        const d = JSON.parse(e.data);
+        if (d && d.msg) emit('log', { lvl: d.lvl || 'info', msg: d.msg });
+      } catch (_) { /* rien */ }
+    });
+    evtSource.addEventListener('disconnected', e => {
+      const wasConnected = state.connected && state.linkKind === 'bridge';
+      teardownSSE();
+      if (state.linkKind === 'bridge') {
+        state.connected = false;
+        state.linkKind = null;
+        state.connState = 'disconnected';
+        state.cpu = null;
+        state.robotInfo = null;
+        setMode('demo');
+        if (wasConnected && !manualDisconnect) {
+          emit('log', { lvl: 'warn', msg: 'Liaison Wi-Fi perdue avec ' + state.rpiHost + ' — bascule en simulateur.' });
+        }
+      }
+    });
+  }
+
+  function connectSocketDirect(targetUrl, userInitiated) {
+    teardownSSE();
+    teardownSocket();
+    serverUrl = normalizeUrl(targetUrl);
+    state.serverUrl = serverUrl;
+    state.rpiHost = extractHost(serverUrl);
+    store.set('serverUrl', serverUrl);
+    store.set('rpiHost', state.rpiHost);
+
+    if (typeof window.io !== 'function') {
+      state.connected = false;
+      state.linkKind = null;
+      state.connState = 'disconnected';
+      setMode('demo');
+      return;
+    }
+
+    manualDisconnect = false;
+    loggedConnectErr = false;
+    state.connected = false;
+    state.linkKind = 'socket';
+    state.connState = 'connecting';
+    state.lastError = null;
+    state.needPassword = false;
+    state.robotInfo = null;
+    emit('status');
+
+    if (userInitiated) {
+      emit('log', { lvl: 'info', msg: 'Connexion directe à la Raspberry Pi (' + serverUrl + ')…' });
+    }
+
+    try {
+      socket = window.io(serverUrl, {
+        reconnection: true,
+        reconnectionDelay: 1500,
+        reconnectionDelayMax: 4000,
+        timeout: 4000,
+        transports: ['websocket', 'polling'],
+      });
+    } catch (e) {
+      state.connState = 'disconnected';
+      state.linkKind = null;
+      state.lastError = 'Adresse invalide';
+      setMode('demo');
+      return;
+    }
 
     socket.on('connect', () => {
+      loggedConnectErr = false;
       state.connected = true;
-      state.transport = socket.io.engine && socket.io.engine.transport ? socket.io.engine.transport.name : 'websocket';
+      state.linkKind = 'socket';
+      state.connState = 'connected';
+      state.lastError = null;
+      state.needPassword = false;
+      state.transport = 'Socket.IO (' + (socket.io.engine && socket.io.engine.transport ? socket.io.engine.transport.name : 'websocket') + ')';
       setMode('robot');
-      emit('log', { lvl: 'ok', msg: 'Connecté à la Raspberry Pi (' + location.host + ')' });
+      emit('log', { lvl: 'ok', msg: 'Connecté à la Raspberry Pi (' + serverUrl + ')' });
     });
     socket.on('disconnect', () => {
+      const wasConnected = state.connected;
       state.connected = false;
+      state.cpu = null;
+      state.robotInfo = null;
+      state.connState = 'disconnected';
       setMode('demo');
-      emit('log', { lvl: 'warn', msg: 'Liaison perdue — bascule en simulateur. Le robot garde sa dernière commande : vérifiez qu\'il est arrêté.' });
+      if (wasConnected && !manualDisconnect) {
+        emit('log', { lvl: 'warn', msg: 'Liaison perdue avec ' + serverUrl + ' — bascule en simulateur. Vérifiez que le robot est arrêté.' });
+      }
     });
-    socket.on('connect_error', () => { if (!state.connected) setMode('demo'); });
+    socket.on('connect_error', () => {
+      if (!state.connected) {
+        state.connState = 'disconnected';
+        state.lastError = 'Raspberry Pi injoignable (' + serverUrl + ')';
+        if (!loggedConnectErr) {
+          loggedConnectErr = true;
+          emit('log', { lvl: 'warn', msg: 'Impossible de joindre la Raspberry Pi sur ' + serverUrl + ' — vérifiez la connexion au Wi-Fi du robot.' });
+        }
+        setMode('demo');
+      }
+    });
 
+    socket.on('robot_info', d => {
+      if (!d) return;
+      state.robotInfo = d;
+      emit('status');
+    });
     socket.on('cpu_temp', d => { state.cpu = d && typeof d.temp === 'number' ? d.temp : null; emit('status'); });
     socket.on('telemetry', d => {
       if (!d) return;
@@ -124,6 +289,154 @@
     });
     socket.on('detections', d => { state.objects = Array.isArray(d) ? d : []; emit('sensors'); });
     socket.on('voice', d => { if (d && d.word) heardWord(d.word); });
+  }
+
+  // ---------- Connexion unifiée (Pont PC Wi-Fi sans code RPi OU Socket.IO direct) ----------
+  async function connect(targetHostOrUrl, userInitiated, creds) {
+    creds = creds || {};
+    if (targetHostOrUrl != null && String(targetHostOrUrl).trim() !== '') {
+      rpiHost = extractHost(targetHostOrUrl);
+      serverUrl = normalizeUrl(targetHostOrUrl);
+      state.rpiHost = rpiHost;
+      state.serverUrl = serverUrl;
+      store.set('rpiHost', rpiHost);
+      store.set('serverUrl', serverUrl);
+    }
+    if (creds.user != null && String(creds.user).trim() !== '') {
+      sshUser = String(creds.user).trim();
+      state.sshUser = sshUser;
+      store.set('sshUser', sshUser);
+    }
+    if (creds.password != null) {
+      sshPass = String(creds.password);
+    }
+    if (userInitiated && opts.forceDemo) {
+      opts.forceDemo = false;
+      store.set('opts', opts);
+    }
+    if (opts.forceDemo) {
+      teardownSocket();
+      teardownSSE();
+      state.connected = false;
+      state.linkKind = null;
+      state.connState = 'disconnected';
+      setMode('demo');
+      return { ok: false };
+    }
+
+    // Si on tourne sur run_pc.py, on passe par le pont PC (détecte app.py OU connecte en Wi-Fi SSH sans code RPi)
+    if (state.bridgeAvailable) {
+      manualDisconnect = false;
+      teardownSocket();
+      teardownSSE();
+      state.connected = false;
+      state.linkKind = null;
+      state.connState = 'connecting';
+      state.lastError = null;
+      state.needPassword = false;
+      state.robotInfo = null;
+      emit('status');
+
+      if (userInitiated) {
+        emit('log', { lvl: 'info', msg: 'Connexion Wi-Fi à la Raspberry Pi (' + rpiHost + ')…' });
+      }
+
+      try {
+        const resp = await fetch('/api/bridge/connect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: rpiHost,
+            user: sshUser,
+            password: sshPass,
+            probe_only: !!creds.probeOnly,
+          }),
+        });
+        const data = await resp.json();
+
+        if (data && data.ok && data.mode === 'direct') {
+          connectSocketDirect(data.url, userInitiated);
+          return data;
+        }
+
+        if (data && data.ok && data.mode === 'ssh') {
+          state.connected = true;
+          state.linkKind = 'bridge';
+          state.connState = 'connected';
+          state.lastError = null;
+          state.needPassword = false;
+          state.robotInfo = data.robot_info || null;
+          state.transport = 'Wi-Fi SSH (sans code RPi)';
+          openBridgeSSE();
+          setMode('robot');
+          const info = state.robotInfo;
+          const espTxt = info ? (info.esp32 ? 'ESP32 OK (' + (info.port || 'USB') + ')' : 'ESP32 non détecté (dry-run)') : '';
+          emit('log', { lvl: 'ok', msg: 'Connecté à la Raspberry Pi (' + rpiHost + ') en Wi-Fi' + (espTxt ? ' · ' + espTxt : '') });
+          return data;
+        }
+
+        const errMsg = (data && data.error) || ('Raspberry Pi injoignable (' + rpiHost + ')');
+        state.connected = false;
+        state.linkKind = null;
+        state.connState = 'disconnected';
+        state.lastError = errMsg;
+        state.needPassword = !!(data && data.need_password);
+        setMode('demo');
+        if (userInitiated) {
+          emit('log', { lvl: 'warn', msg: errMsg });
+        }
+        return data || { ok: false, error: errMsg };
+      } catch (e) {
+        state.connected = false;
+        state.linkKind = null;
+        state.connState = 'disconnected';
+        state.lastError = 'Serveur PC local injoignable';
+        setMode('demo');
+        return { ok: false, error: state.lastError };
+      }
+    }
+
+    // Mode hors run_pc.py (page servie par la RPi ou fichier local file://)
+    connectSocketDirect(serverUrl, userInitiated);
+    return { ok: true, mode: 'direct' };
+  }
+
+  async function scanWifi() {
+    if (!state.bridgeAvailable) return [];
+    try {
+      const r = await fetch('/api/bridge/scan', { cache: 'no-store' });
+      const d = await r.json();
+      return (d && Array.isArray(d.hosts)) ? d.hosts : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function disconnect() {
+    manualDisconnect = true;
+    if (state.linkKind === 'bridge') {
+      teardownSSE();
+      fetch('/api/bridge/disconnect', { method: 'POST', keepalive: true }).catch(() => {});
+    } else if (socket && socket.connected) {
+      try { socket.emit('move', { direction: 'stop' }); } catch (e) { /* rien */ }
+    }
+    teardownSocket();
+    state.connected = false;
+    state.linkKind = null;
+    state.connState = 'disconnected';
+    state.cpu = null;
+    state.robotInfo = null;
+    state.lastError = null;
+    state.needPassword = false;
+    setMode('demo');
+    emit('log', { lvl: 'info', msg: 'Déconnecté de la Raspberry Pi' });
+  }
+
+  function getServerUrl() { return serverUrl; }
+  function getRpiHost() { return rpiHost; }
+  function getSshUser() { return sshUser; }
+  function getVideoUrl() {
+    return state.linkKind === 'bridge' ? '/api/bridge/video_feed' : (serverUrl + '/video_feed');
   }
 
   function setMode(m) {
@@ -141,19 +454,33 @@
   }
 
   // ---------- commandes ----------
+  function sendMoveRaw(cmd) {
+    if (state.mode !== 'robot') return;
+    if (state.linkKind === 'bridge' && state.connected) {
+      fetch('/api/bridge/move', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ direction: cmd }),
+        keepalive: true,
+      }).catch(() => {});
+    } else if (socket && socket.connected) {
+      socket.emit('move', { direction: cmd });
+    }
+  }
+
   function drive(cmd) {
     if (!FIRMWARE[cmd]) return;            // seulement F / B / L / R / S
     if (state.cmd === cmd) return;
     state.cmd = cmd;
-    if (state.mode === 'robot' && socket && socket.connected) socket.emit('move', { direction: cmd });
+    sendMoveRaw(cmd);
     emit('cmd', cmd);
   }
 
   function stop() {
     state.cmd = '__';               // force l'envoi même si déjà à l'arrêt
     drive('stop');
-    if (state.mode === 'robot' && socket && socket.connected) {
-      setTimeout(() => socket.emit('move', { direction: 'stop' }), 60);  // redondance de sécurité
+    if (state.mode === 'robot' && state.connected) {
+      setTimeout(() => sendMoveRaw('stop'), 60);  // redondance de sécurité
     }
   }
 
@@ -169,7 +496,18 @@
       if (data.op === 'down') state.gripper.up = false;
     }
     if (type === 'led') state.led = data.color || null;
-    if (state.mode === 'robot' && socket && socket.connected) socket.emit('action', Object.assign({ type }, data));
+    if (state.mode === 'robot' && state.connected) {
+      if (state.linkKind === 'bridge') {
+        fetch('/api/bridge/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ type }, data)),
+          keepalive: true,
+        }).catch(() => {});
+      } else if (socket && socket.connected) {
+        socket.emit('action', Object.assign({ type }, data));
+      }
+    }
     emit('action', { type, data });
   }
 
@@ -435,19 +773,66 @@
     } catch (e) { /* synthèse indisponible */ }
   }
 
+  async function detectBridgeAndStart() {
+    if (isLocalClient && location.protocol.startsWith('http')) {
+      try {
+        const resp = await fetch('/api/bridge/status', { cache: 'no-store' });
+        if (resp.ok) {
+          const st = await resp.json();
+          if (st && st.bridge) {
+            state.bridgeAvailable = true;
+            emit('status');
+            if (st.connected && st.mode === 'ssh') {
+              rpiHost = st.host || rpiHost;
+              sshUser = st.user || sshUser;
+              state.rpiHost = rpiHost;
+              state.sshUser = sshUser;
+              state.connected = true;
+              state.linkKind = 'bridge';
+              state.connState = 'connected';
+              state.robotInfo = st.robot_info || null;
+              state.cpu = st.cpu_temp != null ? st.cpu_temp : null;
+              state.transport = 'Wi-Fi SSH (sans code RPi)';
+              openBridgeSSE();
+              setMode('robot');
+              emit('log', { lvl: 'ok', msg: 'Reconnecté à la session Wi-Fi RPi (' + rpiHost + ')' });
+              return;
+            }
+            if (!opts.forceDemo) {
+              connect(rpiHost, false, { probeOnly: true });
+            }
+            return;
+          }
+        }
+      } catch (e) { /* pas de serveur pont local */ }
+    }
+    connect();
+  }
+
   window.Robot = {
-    state, cal, opts, CAPS, CMD_LABEL, FIRMWARE,
-    on, emit, connect, drive, stop, action, heardWord, resetPose, drawMap, beep, say,
+    state, cal, opts, CAPS, CMD_LABEL, FIRMWARE, DEFAULT_RPI_URL, DEFAULT_RPI_HOST, isLocalClient,
+    on, emit, connect, disconnect, scanWifi, extractHost, normalizeUrl, getServerUrl, getRpiHost, getSshUser, getVideoUrl,
+    drive, stop, action, heardWord, resetPose, drawMap, beep, say,
     saveCal() { store.set('cal', cal); },
     saveOpts() { store.set('opts', opts); },
     setForceDemo(v) {
       opts.forceDemo = v; store.set('opts', opts);
-      if (v) setMode('demo');
-      else if (socket && socket.connected) setMode('robot');
-      else if (!socket) connect();
+      if (v) {
+        if (state.linkKind === 'bridge') {
+          teardownSSE();
+          fetch('/api/bridge/disconnect', { method: 'POST', keepalive: true }).catch(() => {});
+        }
+        teardownSocket();
+        state.connected = false;
+        state.linkKind = null;
+        state.connState = 'disconnected';
+        setMode('demo');
+      } else {
+        connect(state.bridgeAvailable ? rpiHost : serverUrl, true);
+      }
     },
     get socket() { return socket; },
     store,
-    start() { connect(); requestAnimationFrame(step); },
+    start() { detectBridgeAndStart(); requestAnimationFrame(step); },
   };
 })();

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="theme-color" content="#120a07">
   <title>KACHOW · Poste de pilotage</title>
-  <link rel="stylesheet" href="../../rpi-gui/static/css/style.css">
+  <link rel="stylesheet" href="../static/css/style.css">
 </head>
 <body>
 <div class="app" id="app">
@@ -36,9 +36,10 @@
     </nav>
 
     <div class="status">
-      <div class="chip" id="chip-link" title="Liaison WebSocket avec la Raspberry Pi">
-        <span class="dot"></span><span class="chip-label">Connexion</span><b id="st-link">—</b>
-      </div>
+      <button type="button" class="chip chip-btn" id="chip-link" title="Cliquer pour configurer ou connecter la Raspberry Pi" aria-expanded="false" aria-controls="conn-popover">
+        <span class="dot"></span><span class="chip-label">RPi</span><b id="st-link">Déconnecté</b>
+        <svg class="chip-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5L6 7.5L9 4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
       <div class="chip" id="chip-batt" title="Batterie LiPo 3S (nécessite la télémétrie)">
         <span class="batt"><i id="batt-fill"></i></span><b id="st-batt">—</b>
       </div>
@@ -61,9 +62,43 @@
     </div>
   </header>
 
+  <!-- ============ POPOVER CONNEXION RPI ============ -->
+  <div class="conn-popover panel" id="conn-popover" hidden role="dialog" aria-label="Connexion à la Raspberry Pi">
+    <div class="conn-head">
+      <div class="conn-status-line" id="pop-status" data-state="err">
+        <span class="dot"></span>
+        <b id="pop-status-text">Déconnecté</b>
+      </div>
+      <button type="button" class="conn-close" id="pop-close" aria-label="Fermer">✕</button>
+    </div>
+    <p class="conn-hint">Connectez votre PC au Wi-Fi de la Raspberry Pi — <b>aucun code à lancer sur la RPi</b>, cliquez simplement sur Connecter :</p>
+    <form class="conn-form-wrap" id="pop-conn-form">
+      <div class="conn-form">
+        <input type="text" class="conn-input" id="pop-rpi-url" placeholder="10.42.0.1 ou raspberrypi.local" spellcheck="false" autocomplete="off">
+        <button type="submit" class="conn-btn" id="pop-conn-btn">Connecter</button>
+      </div>
+      <div class="conn-creds bridge-only">
+        <input type="text" class="conn-input conn-input-sm" id="pop-ssh-user" placeholder="Utilisateur (pi)" spellcheck="false" autocomplete="username" aria-label="Utilisateur SSH Raspberry Pi">
+        <input type="password" class="conn-input conn-input-sm" id="pop-ssh-pass" placeholder="Mot de passe RPi (si requis)" autocomplete="current-password" aria-label="Mot de passe SSH Raspberry Pi">
+      </div>
+    </form>
+    <div class="conn-presets" data-presets>
+      <button type="button" class="preset-btn" data-url="10.42.0.1">10.42.0.1 (AP)</button>
+      <button type="button" class="preset-btn" data-url="192.168.4.1">192.168.4.1</button>
+      <button type="button" class="preset-btn" data-url="raspberrypi.local">raspberrypi.local</button>
+      <button type="button" class="preset-btn preset-scan bridge-only" data-scan>Scanner Wi-Fi</button>
+    </div>
+    <div class="conn-found bridge-only" data-scan-results hidden></div>
+    <div class="conn-meta" id="pop-meta"></div>
+  </div>
+
   <div class="mode-banner" id="mode-banner" hidden>
-    <span class="pill">Démo</span>
-    <span>Aucun robot connecté : les commandes pilotent le <b>simulateur</b>. Lancez <code>app.py</code> sur la Raspberry Pi pour piloter le vrai robot.</span>
+    <span class="pill" id="banner-pill">Hors ligne</span>
+    <span id="banner-text">Non connecté à la Raspberry Pi (<code id="banner-url">10.42.0.1</code>) — commandes sur le <b>simulateur</b>.</span>
+    <div class="banner-actions">
+      <button type="button" class="ghost-btn" id="banner-connect">Connecter</button>
+      <button type="button" class="ghost-btn" id="banner-config">Configurer Wi-Fi</button>
+    </div>
   </div>
 
   <main class="views">
@@ -83,7 +118,7 @@
           <div class="vision">
             <div class="cam-wrap" id="cam-wrap">
               <div class="cam-module is-off" id="cam-module">
-                <img id="camera-feed" alt="Flux caméra en direct" data-src="{{ url_for('video_feed') }}">
+                <img id="camera-feed" alt="Flux caméra en direct">
                 <div class="cam-off">
                   <div class="dots-icon" aria-hidden="true"></div>
                   <span>CAMÉRA HORS LIGNE</span>
@@ -278,30 +313,57 @@
         <div class="panel">
           <div class="panel-head"><h2><i>01</i>Connexion Wi-Fi</h2></div>
           <div class="set-body">
+            <div class="conn-box">
+              <div class="conn-status-line" id="set-status" data-state="err">
+                <span class="dot"></span>
+                <b id="set-status-text">Déconnecté</b>
+              </div>
+              <form class="conn-form-wrap" id="set-conn-form">
+                <div class="conn-form">
+                  <input type="text" class="conn-input" id="set-rpi-url" placeholder="10.42.0.1 ou raspberrypi.local" spellcheck="false" autocomplete="off">
+                  <button type="submit" class="conn-btn" id="set-conn-btn">Connecter</button>
+                </div>
+                <div class="conn-creds bridge-only">
+                  <input type="text" class="conn-input conn-input-sm" id="set-ssh-user" placeholder="Utilisateur (pi)" spellcheck="false" autocomplete="username" aria-label="Utilisateur SSH Raspberry Pi">
+                  <input type="password" class="conn-input conn-input-sm" id="set-ssh-pass" placeholder="Mot de passe RPi (si requis)" autocomplete="current-password" aria-label="Mot de passe SSH Raspberry Pi">
+                </div>
+              </form>
+              <div class="conn-presets" data-presets>
+                <button type="button" class="preset-btn" data-url="10.42.0.1">10.42.0.1 (AP)</button>
+                <button type="button" class="preset-btn" data-url="192.168.4.1">192.168.4.1</button>
+                <button type="button" class="preset-btn" data-url="raspberrypi.local">raspberrypi.local</button>
+                <button type="button" class="preset-btn preset-scan bridge-only" data-scan>Scanner Wi-Fi</button>
+              </div>
+              <div class="conn-found bridge-only" data-scan-results hidden></div>
+              <div class="conn-meta" id="set-meta"></div>
+            </div>
             <div class="radio-cards" id="wifi-mode">
               <label class="rcard">
                 <input type="radio" name="wifi" value="ap">
                 <b>Point d'accès du robot</b>
-                <span>La RPi5 diffuse son propre réseau (ex. <code>KACHOW-AP</code>). Fonctionne partout, sans Internet. Adresse fixe : <code>http://10.42.0.1:5000</code>.</span>
+                <span>La RPi5 diffuse son propre réseau (ex. <code>KACHOW-AP</code>). Fonctionne partout, sans Internet. Adresse fixe : <code>10.42.0.1</code>.</span>
               </label>
               <label class="rcard">
                 <input type="radio" name="wifi" value="lan">
                 <b>Réseau commun</b>
-                <span>Robot et ordinateur sur le même Wi-Fi (ex. réseau ISEP). Accès à Internet conservé, mais l'IP du robot peut changer.</span>
+                <span>Robot et ordinateur sur le même Wi-Fi (ex. réseau ISEP). Utilisez <code>raspberrypi.local</code> ou cliquez sur <b>Scanner Wi-Fi</b>.</span>
               </label>
             </div>
             <dl class="kv">
-              <dt>Adresse de l'interface</dt><dd id="kv-url">—</dd>
+              <dt>Raspberry Pi cible</dt><dd id="kv-rpi">—</dd>
+              <dt>État de liaison</dt><dd id="kv-status">—</dd>
               <dt>Transport</dt><dd id="kv-transport">—</dd>
               <dt>Mode</dt><dd id="kv-mode">—</dd>
+              <dt>Page ouverte depuis</dt><dd id="kv-url">—</dd>
             </dl>
             <details class="howto">
-              <summary>Activer le point d'accès sur la Raspberry Pi 5</summary>
-<pre>sudo nmcli dev wifi hotspot ifname wlan0 \
+              <summary>Configuration Wi-Fi sur la Raspberry Pi (optionnel)</summary>
+<pre># Aucun code à lancer sur la RPi — il suffit que le Wi-Fi et SSH soient actifs.
+# (Optionnel) Pour diffuser un point d'accès Wi-Fi directement depuis la RPi :
+sudo nmcli dev wifi hotspot ifname wlan0 \
      ssid KACHOW-AP password "kachow2027"
 sudo nmcli connection modify Hotspot \
-     connection.autoconnect yes
-# puis : python3 app.py → http://10.42.0.1:5000</pre>
+     connection.autoconnect yes</pre>
             </details>
           </div>
         </div>
@@ -347,9 +409,9 @@ sudo nmcli connection modify Hotspot \
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 </div>
 
-<script src="../../rpi-gui/static/js/vendor/socket.io.min.js"></script>
-<script src="../../rpi-gui/static/js/robot.js"></script>
-<script src="../../rpi-gui/static/js/blocks.js"></script>
-<script src="../../rpi-gui/static/js/main.js"></script>
+<script src="../static/js/vendor/socket.io.min.js"></script>
+<script src="../static/js/robot.js"></script>
+<script src="../static/js/blocks.js"></script>
+<script src="../static/js/main.js"></script>
 </body>
 </html>
