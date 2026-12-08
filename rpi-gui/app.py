@@ -187,6 +187,39 @@ if esp32_port:
 else:
     print("[WARNING] No ESP32 detected on USB ports. Running in dry-run mode.")
 
+def _parse_dist_val(raw):
+    try:
+        v = float(raw)
+        return round(v, 1) if 0.0 <= v <= 400.0 else None
+    except Exception:
+        return None
+
+def serial_telemetry_reader():
+    """Background task reading HC-SR04 distances (D:<front>,<left>) from ESP32 serial."""
+    global ser
+    while True:
+        if ser and ser.is_open:
+            try:
+                raw = ser.readline()
+                if not raw:
+                    continue
+                line = raw.decode('utf-8', errors='ignore').strip()
+                if line.startswith('D:'):
+                    parts = line[2:].split(',')
+                    if len(parts) >= 2:
+                        socketio.emit('telemetry', {
+                            'dist_front': _parse_dist_val(parts[0]),
+                            'dist_left': _parse_dist_val(parts[1]),
+                        })
+            except Exception as e:
+                print(f"[WARNING] Serial read error: {e}")
+                time.sleep(0.2)
+        else:
+            time.sleep(0.5)
+
+if ser and ser.is_open:
+    socketio.start_background_task(serial_telemetry_reader)
+
 # --- Camera Module 3 Setup ---
 CAM_FPS = 3
 FRAME_INTERVAL = 1.0 / CAM_FPS

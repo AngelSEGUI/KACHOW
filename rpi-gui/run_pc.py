@@ -52,7 +52,7 @@ COMMAND_MAP = {
 # (aucun fichier à copier, aucune dépendance pip requise sur la RPi)
 # =====================================================================
 RPI_AGENT_CODE = r"""
-import glob, json, os, re, shutil, signal, subprocess, sys, termios, threading, time
+import glob, json, os, re, select, shutil, signal, subprocess, sys, termios, threading, time
 
 out_lock = threading.Lock()
 def emit(obj):
@@ -198,12 +198,41 @@ class RawSerial:
         attrs[5] = termios.B115200
         termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
         self.is_open = True
+        self._buf = bytearray()
 
     def write(self, data):
         if self.is_open:
             os.write(self.fd, data)
 
+    def readline(self):
+        if not self.is_open:
+            return b""
+        nl = self._buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self._buf[:nl + 1])
+            del self._buf[:nl + 1]
+            return line
+        r, _, _ = select.select([self.fd], [], [], 0.15)
+        if not r:
+            return b""
+        try:
+            chunk = os.read(self.fd, 256)
+        except BlockingIOError:
+            return b""
+        if not chunk:
+            return b""
+        self._buf.extend(chunk)
+        nl = self._buf.find(b"\n")
+        if nl != -1:
+            line = bytes(self._buf[:nl + 1])
+            del self._buf[:nl + 1]
+            return line
+        if len(self._buf) > 1024:
+            self._buf.clear()
+        return b""
+
     def reset_buffers(self):
+        self._buf.clear()
         try:
             termios.tcflush(self.fd, termios.TCIOFLUSH)
         except Exception:
@@ -311,6 +340,31 @@ def cleanup(*_):
 
 signal.signal(signal.SIGTERM, lambda *_: (cleanup(), sys.exit(0)))
 
+def parse_dist_val(raw):
+    try:
+        v = float(raw)
+        return round(v, 1) if 0.0 <= v <= 400.0 else None
+    except Exception:
+        return None
+
+def serial_read_loop():
+    while not stop_evt.is_set() and ser is not None:
+        try:
+            raw = ser.readline()
+            if not raw:
+                continue
+            line = raw.decode("utf-8", errors="ignore").strip()
+            if line.startswith("D:"):
+                parts = line[2:].split(",")
+                if len(parts) >= 2:
+                    emit({
+                        "event": "telemetry",
+                        "dist_front": parse_dist_val(parts[0]),
+                        "dist_left": parse_dist_val(parts[1]),
+                    })
+        except Exception:
+            time.sleep(0.1)
+
 def stats_loop():
     while not stop_evt.is_set():
         st = get_rpi_stats()
@@ -320,6 +374,8 @@ def stats_loop():
         stop_evt.wait(2.0)
 
 threading.Thread(target=stats_loop, daemon=True).start()
+if ser is not None:
+    threading.Thread(target=serial_read_loop, daemon=True).start()
 
 emit({
     "event": "ready",
@@ -681,6 +737,7 @@ class RPiBridge:
         self._robot_info = None
         self._cpu_temp = None
         self._rpi_stats = None
+        self._telemetry = None
         self._error = None
 
         self._proc = None
@@ -727,6 +784,7 @@ class RPiBridge:
                 'robot_info': self._robot_info,
                 'cpu_temp': self._cpu_temp,
                 'rpi_stats': self._rpi_stats,
+                'telemetry': self._telemetry,
                 'error': self._error,
             }
 
@@ -935,6 +993,14 @@ class RPiBridge:
                             if stats['temp'] is not None:
                                 self._cpu_temp = stats['temp']
                         self._broadcast('rpi_stats', stats)
+                    elif ev == 'telemetry':
+                        tel = {
+                            'dist_front': msg.get('dist_front'),
+                            'dist_left': msg.get('dist_left'),
+                        }
+                        with self._lock:
+                            self._telemetry = tel
+                        self._broadcast('telemetry', tel)
                     elif ev == 'cpu_temp':
                         t = msg.get('temp')
                         with self._lock:
@@ -955,6 +1021,7 @@ class RPiBridge:
                         self._proc = None
                         self._cpu_temp = None
                         self._rpi_stats = None
+                        self._telemetry = None
                         self._robot_info = None
                 if was_active:
                     self._stop_camera()
@@ -1110,6 +1177,7 @@ class RPiBridge:
             self._direct_url = None
             self._cpu_temp = None
             self._rpi_stats = None
+            self._telemetry = None
             self._robot_info = None
             self._password = ''
         if proc is not None:

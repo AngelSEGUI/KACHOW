@@ -30,10 +30,11 @@
     { key: 'left',     label: 'Rotation gauche',      serial: 'L', ok: true },
     { key: 'right',    label: 'Rotation droite',      serial: 'R', ok: true },
     { key: 'stop',     label: 'Arrêt',                serial: 'S', ok: true },
+    { key: 'us',       label: 'Ultrasons HC-SR04 (Avant IO28/29 · Gauche IO37/38)', serial: 'D:av,g', ok: true },
     { key: 'gripper',  label: 'Pince ouvrir / fermer / lever', serial: '—', ok: false },
     { key: 'led',      label: 'LED témoin',           serial: '—', ok: false },
     { key: 'audio',    label: 'Haut-parleur / synthèse vocale', serial: '—', ok: false },
-    { key: 'sensors',  label: 'Télémétrie (HC-SR04, chocs, IMU, batterie)', serial: '—', ok: false },
+    { key: 'sensors',  label: 'Autres capteurs (chocs, IMU, batterie)', serial: '—', ok: false },
   ];
 
   const CMD_LABEL = {
@@ -128,7 +129,7 @@
     cmd: 'stop',
     pose: { ...START },
     trail: [],
-    dist: { front: null, back: null },
+    dist: { front: null, left: null, back: null },
     bump: { front: false, back: false, left: false, right: false },
     heading: null,
     objects: [],
@@ -191,6 +192,18 @@
     state.voltageError = '';
   }
 
+  function applyTelemetry(d) {
+    if (!d) return;
+    state.telemetry = true;
+    if (d.battery != null) state.battery = d.battery;
+    if ('dist_front' in d) state.dist.front = typeof d.dist_front === 'number' ? d.dist_front : null;
+    if ('dist_left' in d) state.dist.left = typeof d.dist_left === 'number' ? d.dist_left : null;
+    if ('dist_back' in d) state.dist.back = typeof d.dist_back === 'number' ? d.dist_back : null;
+    if (d.heading != null) state.heading = d.heading;
+    if (d.bump) Object.assign(state.bump, d.bump);
+    emit('status'); emit('sensors');
+  }
+
   function openBridgeSSE() {
     teardownSSE();
     if (typeof window.EventSource !== 'function') return;
@@ -199,12 +212,18 @@
       try {
         const d = JSON.parse(e.data);
         if (d && d.rpi_stats) { applyRpiStats(d.rpi_stats); emit('status'); }
+        if (d && d.telemetry) { applyTelemetry(d.telemetry); }
       } catch (_) { /* rien */ }
     });
     evtSource.addEventListener('rpi_stats', e => {
       try {
         applyRpiStats(JSON.parse(e.data));
         emit('status');
+      } catch (_) { /* rien */ }
+    });
+    evtSource.addEventListener('telemetry', e => {
+      try {
+        applyTelemetry(JSON.parse(e.data));
       } catch (_) { /* rien */ }
     });
     evtSource.addEventListener('cpu_temp', e => {
@@ -325,16 +344,7 @@
     });
     socket.on('rpi_stats', d => { applyRpiStats(d); emit('status'); });
     socket.on('cpu_temp', d => { state.cpu = d && typeof d.temp === 'number' ? d.temp : null; emit('status'); });
-    socket.on('telemetry', d => {
-      if (!d) return;
-      state.telemetry = true;
-      if (d.battery != null) state.battery = d.battery;
-      if (d.dist_front != null) state.dist.front = d.dist_front;
-      if (d.dist_back != null) state.dist.back = d.dist_back;
-      if (d.heading != null) state.heading = d.heading;
-      if (d.bump) Object.assign(state.bump, d.bump);
-      emit('status'); emit('sensors');
-    });
+    socket.on('telemetry', applyTelemetry);
     socket.on('detections', d => { state.objects = Array.isArray(d) ? d : []; emit('sensors'); });
     socket.on('voice', d => { if (d && d.word) heardWord(d.word); });
   }
@@ -494,9 +504,10 @@
     if (m === 'robot') {
       // l'odométrie repart de zéro, sans obstacles connus
       state.pose = { x: 0, y: 0, th: 0 }; state.trail = [];
-      state.dist = { front: null, back: null }; state.heading = null;
+      state.dist = { front: null, left: null, back: null }; state.heading = null;
+      state.telemetry = false;
     } else {
-      state.pose = { ...START }; state.trail = []; state.ballHeld = false;
+      state.pose = { ...START }; state.trail = []; state.ballHeld = false; state.telemetry = false;
     }
     emit('mode', m); emit('status');
   }
@@ -650,6 +661,7 @@
     }
     if (state.mode === 'demo') {
       state.dist.front = ray(p.x + Math.sin(p.th) * 13, p.y + Math.cos(p.th) * 13, p.th);
+      state.dist.left = ray(p.x + Math.sin(p.th - Math.PI / 2) * 9, p.y + Math.cos(p.th - Math.PI / 2) * 9, p.th - Math.PI / 2);
       state.dist.back = ray(p.x - Math.sin(p.th) * 13, p.y - Math.cos(p.th) * 13, p.th + Math.PI);
       state.heading = ((p.th * 180 / Math.PI) % 360 + 360) % 360;
       // caméra simulée : cône de 60° devant le robot
@@ -746,14 +758,18 @@
     ctx.save();
     ctx.translate(p.x, p.y);
     ctx.rotate(-p.th);
-    // faisceaux ultrason
+    // faisceaux ultrason (Avant + Gauche)
     if (demo) {
       ctx.fillStyle = col('--beam');
-      for (const [dir, d] of [[1, state.dist.front], [-1, state.dist.back]]) {
-        if (d == null) continue;
-        const L = d + 13;
-        ctx.beginPath(); ctx.moveTo(0, 13 * dir);
-        ctx.lineTo(Math.tan(0.13) * L, L * dir); ctx.lineTo(-Math.tan(0.13) * L, L * dir); ctx.closePath(); ctx.fill();
+      if (state.dist.front != null) {
+        const L = state.dist.front + 13;
+        ctx.beginPath(); ctx.moveTo(0, 13);
+        ctx.lineTo(Math.tan(0.13) * L, L); ctx.lineTo(-Math.tan(0.13) * L, L); ctx.closePath(); ctx.fill();
+      }
+      if (state.dist.left != null) {
+        const L = state.dist.left + 9;
+        ctx.beginPath(); ctx.moveTo(-9, 0);
+        ctx.lineTo(-L, Math.tan(0.13) * L); ctx.lineTo(-L, -Math.tan(0.13) * L); ctx.closePath(); ctx.fill();
       }
       // cône caméra
       ctx.fillStyle = col('--cam-cone');
@@ -841,6 +857,7 @@
               state.robotInfo = st.robot_info || null;
               if (st.rpi_stats) applyRpiStats(st.rpi_stats);
               else state.cpu = st.cpu_temp != null ? st.cpu_temp : null;
+              if (st.telemetry) applyTelemetry(st.telemetry);
               state.transport = 'Wi-Fi SSH (sans code RPi)';
               openBridgeSSE();
               setMode('robot');

@@ -483,14 +483,17 @@ document.addEventListener('DOMContentLoaded', () => {
   // ------------------------------------------------------------ capteurs
   let lastSensors = 0;
   function updateSensors() {
-    const fmt = d => d == null ? '—' : (d >= 400 ? '> 400' : Math.round(d)) + ' cm';
+    const fmt = d => d == null ? '—' : (d >= 400 ? '> 400' : (d < 100 ? d.toFixed(1) : Math.round(d))) + ' cm';
     const pct = d => d == null ? 0 : Math.max(0, Math.min(100, 100 - d / 2));
-    for (const [k, id] of [['front', 's-dfront'], ['back', 's-dback']]) {
+    for (const [k, id] of [['front', 's-dfront'], ['left', 's-dleft']]) {
       const d = S.dist[k];
-      $('#' + id).textContent = fmt(d);
+      const valEl = $('#' + id);
+      if (valEl) valEl.textContent = fmt(d);
       const bar = $('#' + id + '-bar');
-      bar.style.width = pct(d) + '%';
-      bar.dataset.level = d == null ? '' : d < 15 ? 'err' : d < 35 ? 'warn' : 'ok';
+      if (bar) {
+        bar.style.width = pct(d) + '%';
+        bar.dataset.level = d == null ? '' : d < 15 ? 'err' : d < 35 ? 'warn' : 'ok';
+      }
     }
     $$('#bumpers i').forEach(i => i.classList.toggle('is-on', !!S.bump[i.dataset.side]));
     const h = S.heading != null ? S.heading : ((S.pose.th * 180 / Math.PI) % 360 + 360) % 360;

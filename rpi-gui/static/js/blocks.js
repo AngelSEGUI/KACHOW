@@ -15,7 +15,8 @@
   ];
 
   const SIDE4 = [['any', 'n\'importe quel côté'], ['front', 'avant'], ['back', 'arrière'], ['left', 'gauche'], ['right', 'droite']];
-  const US = [['front', 'AV'], ['back', 'AR']];
+  const US = [['front', 'AV'], ['left', 'Gauche'], ['back', 'AR']];
+  const usLabel = s => s === 'front' ? 'AV' : s === 'left' ? 'Gauche' : 'AR';
   const OPS = [['<', '<'], ['>', '>']];
   const LABELS = [['any', 'un objet'], ['balle', 'balle'], ['personne', 'personne'], ['bouteille', 'bouteille'], ['cube rouge', 'cube rouge']];
   const WORDS = [['avant', 'avant'], ['arrière', 'arrière'], ['droite', 'droite'], ['gauche', 'gauche'], ['stop', 'stop']];
@@ -67,14 +68,14 @@
 
     // --- Capteurs (mesures + conditions) ---
     measure: { cat: 'sense', parts: ['Mesurer distance', sel('s', US)],
-             run: (n, x) => { const d = R.state.dist[n.p.s]; x.log('📏 Distance ' + (n.p.s === 'front' ? 'AV' : 'AR') + ' : ' + (d == null ? 'indisponible' : Math.round(d) + ' cm')); },
-             code: p => `print(distance("${p.s === 'front' ? 'AV' : 'AR'}"))` },
+             run: (n, x) => { const d = R.state.dist[n.p.s]; x.log('📏 Distance ' + usLabel(n.p.s) + ' : ' + (d == null ? 'indisponible' : (d < 100 ? d.toFixed(1) : Math.round(d)) + ' cm')); },
+             code: p => `print(distance("${usLabel(p.s)}"))` },
     cBump: { cat: 'sense', cond: true, parts: ['choc', sel('s', SIDE4), 'actif'],
              eval: n => n.p.s === 'any' ? Object.values(R.state.bump).some(Boolean) : !!R.state.bump[n.p.s],
              code: p => p.s === 'any' ? `choc()` : `choc("${p.s}")` },
     cDist: { cat: 'sense', cond: true, parts: ['distance', sel('s', US), sel('op', OPS), num('v', 20, 0, 400), 'cm'],
-             eval: (n, x) => { const d = R.state.dist[n.p.s]; if (d == null) { x.warnOnce('dist', 'Distance indisponible (télémétrie non émise par app.py) → condition fausse.'); return false; } return n.p.op === '<' ? d < n.p.v : d > n.p.v; },
-             code: p => `distance("${p.s === 'front' ? 'AV' : 'AR'}") ${p.op} ${p.v}` },
+             eval: (n, x) => { const d = R.state.dist[n.p.s]; if (d == null) { x.warnOnce('dist', 'Distance indisponible (flashez esp32_firmware.ino ou vérifiez le câblage HC-SR04) → condition fausse.'); return false; } return n.p.op === '<' ? d < n.p.v : d > n.p.v; },
+             code: p => `distance("${usLabel(p.s)}") ${p.op} ${p.v}` },
     cObj:  { cat: 'sense', cond: true, parts: ['caméra voit', sel('l', LABELS)],
              eval: n => R.state.objects.some(o => n.p.l === 'any' || o.label === n.p.l),
              code: p => p.l === 'any' ? `camera.objet()` : `camera.voit("${p.l}")` },
