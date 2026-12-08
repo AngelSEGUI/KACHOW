@@ -39,16 +39,41 @@ def add_cors_headers(response):
     return response
 
 # --- Helper: Get Raspberry Pi CPU Temperature & Precise Voltage ---
-VCGENCMD = shutil.which("vcgencmd") or ("/usr/bin/vcgencmd" if os.path.exists("/usr/bin/vcgencmd") else None)
+def _find_vcgencmd():
+    p = shutil.which("vcgencmd")
+    if p:
+        return p
+    for cand in ("/usr/bin/vcgencmd", "/bin/vcgencmd", "/opt/vc/bin/vcgencmd", "/usr/sbin/vcgencmd"):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+VCGENCMD = _find_vcgencmd()
 
 def _run_vcgencmd(*args):
     if not VCGENCMD:
-        return ""
+        return "", "vcgencmd introuvable sur la RPi"
+    last_err = ""
+    for cmd in ([VCGENCMD, *args], ["sudo", "-n", VCGENCMD, *args]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=2.5)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout, ""
+            err = (r.stderr or r.stdout or "").strip()
+            if err:
+                last_err = err.splitlines()[-1]
+        except Exception as e:
+            last_err = str(e)
+    return "", last_err
+
+def get_rpi_model():
     try:
-        r = subprocess.run([VCGENCMD, *args], capture_output=True, text=True, timeout=1.5)
-        return r.stdout if r.returncode == 0 else ""
+        with open("/proc/device-tree/model", "r") as f:
+            return f.read().replace("\x00", "").strip()
     except Exception:
         return ""
+
+RPI_MODEL = get_rpi_model()
 
 def get_cpu_temp():
     try:
@@ -57,8 +82,8 @@ def get_cpu_temp():
             return round(temp_raw / 1000.0, 2)
     except Exception:
         pass
-    out = _run_vcgencmd("measure_temp")
-    m = re.search(r"temp=([0-9.]+)", out)
+    out, _ = _run_vcgencmd("measure_temp")
+    m = re.search(r"temp\s*=\s*([0-9.]+)", out, re.I)
     return round(float(m.group(1)), 2) if m else None
 
 def get_rpi_stats():
@@ -68,24 +93,30 @@ def get_rpi_stats():
     undervoltage = False
     undervoltage_past = False
     throttled = False
+    v_err = ""
 
-    adc_out = _run_vcgencmd("pmic_read_adc")
+    adc_out, adc_err = _run_vcgencmd("pmic_read_adc")
     if adc_out:
-        m5 = re.search(r"EXT5V_V\s+volt\(\d+\)=([0-9.]+)V", adc_out)
+        m5 = re.search(r"EXT5V_V\b[^=\n]*=\s*([0-9.]+)\s*V", adc_out, re.I)
         if m5:
             voltage_5v = round(float(m5.group(1)), 3)
-        mc = re.search(r"VDD_CORE_V\s+volt\(\d+\)=([0-9.]+)V", adc_out)
+        mc = re.search(r"VDD_CORE_V\b[^=\n]*=\s*([0-9.]+)\s*V", adc_out, re.I)
         if mc:
             voltage_core = round(float(mc.group(1)), 3)
+    elif adc_err:
+        v_err = adc_err
 
     if voltage_core is None:
-        v_out = _run_vcgencmd("measure_volts", "core")
-        mv = re.search(r"volt=([0-9.]+)V", v_out)
+        v_out, core_err = _run_vcgencmd("measure_volts", "core")
+        mv = re.search(r"volt\s*=\s*([0-9.]+)\s*V", v_out, re.I)
         if mv:
             voltage_core = round(float(mv.group(1)), 3)
+            v_err = ""
+        elif core_err and not v_err:
+            v_err = core_err
 
-    th_out = _run_vcgencmd("get_throttled")
-    mt = re.search(r"throttled=0x([0-9a-fA-F]+)", th_out)
+    th_out, _ = _run_vcgencmd("get_throttled")
+    mt = re.search(r"throttled\s*=\s*0x([0-9a-fA-F]+)", th_out, re.I)
     if mt:
         flags = int(mt.group(1), 16)
         undervoltage = bool(flags & 0x1)
@@ -99,6 +130,8 @@ def get_rpi_stats():
         'undervoltage': undervoltage,
         'undervoltage_past': undervoltage_past,
         'throttled': throttled,
+        'model': RPI_MODEL,
+        'voltage_error': v_err if (voltage_5v is None and voltage_core is None) else '',
     }
 
 def temp_broadcaster():

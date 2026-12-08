@@ -353,7 +353,15 @@ document.addEventListener('DOMContentLoaded', () => {
     } else {
       stVolt.textContent = '—';
       voltChip.dataset.state = 'idle';
-      voltChip.title = "Tension d'alimentation reçue par la Raspberry Pi";
+      if (S.connected && S.voltageError) {
+        voltDetail = 'Indisponible (' + S.voltageError + ')';
+        voltChip.title = 'Tension RPi : ' + voltDetail;
+      } else if (S.connected && S.linkKind === 'socket') {
+        voltDetail = '— (relancez app.py à jour sur la RPi ou utilisez le pont Wi-Fi SSH)';
+        voltChip.title = 'Tension RPi : ' + voltDetail;
+      } else {
+        voltChip.title = "Tension d'alimentation reçue par la Raspberry Pi";
+      }
     }
 
     $('#st-cam').textContent = S.camera === 'live' ? 'Live' : S.camera === 'wait' ? '…' : 'Off';

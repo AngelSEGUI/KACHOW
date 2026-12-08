@@ -121,6 +121,8 @@
     undervoltage: false,
     undervoltagePast: false,
     throttled: false,
+    rpiModel: '',
+    voltageError: '',
     battery: null,         // %
     camera: 'off',         // 'live' | 'off'
     cmd: 'stop',
@@ -170,6 +172,8 @@
     if (d.undervoltage != null) state.undervoltage = !!d.undervoltage;
     if (d.undervoltage_past != null) state.undervoltagePast = !!d.undervoltage_past;
     if (d.throttled != null) state.throttled = !!d.throttled;
+    if (d.model) state.rpiModel = String(d.model);
+    if (d.voltage_error != null) state.voltageError = String(d.voltage_error);
     if (state.undervoltage && !prevUnder) {
       const v = state.voltage5v != null ? ' (' + state.voltage5v.toFixed(3) + ' V)' : '';
       emit('log', { lvl: 'err', msg: 'Sous-tension détectée sur la Raspberry Pi' + v + ' — vérifiez la batterie / l\'alimentation 5V.' });
@@ -183,6 +187,8 @@
     state.undervoltage = false;
     state.undervoltagePast = false;
     state.throttled = false;
+    state.rpiModel = '';
+    state.voltageError = '';
   }
 
   function openBridgeSSE() {
