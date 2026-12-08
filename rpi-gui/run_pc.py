@@ -52,7 +52,7 @@ COMMAND_MAP = {
 # (aucun fichier à copier, aucune dépendance pip requise sur la RPi)
 # =====================================================================
 RPI_AGENT_CODE = r"""
-import glob, json, os, shutil, signal, subprocess, sys, termios, threading, time
+import glob, json, os, re, shutil, signal, subprocess, sys, termios, threading, time
 
 out_lock = threading.Lock()
 def emit(obj):
@@ -63,12 +63,66 @@ def emit(obj):
         except Exception:
             pass
 
+VCGENCMD = shutil.which("vcgencmd") or ("/usr/bin/vcgencmd" if os.path.exists("/usr/bin/vcgencmd") else None)
+
+def _run_vcgencmd(*args):
+    if not VCGENCMD:
+        return ""
+    try:
+        r = subprocess.run([VCGENCMD, *args], capture_output=True, text=True, timeout=1.5)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
 def get_cpu_temp():
     try:
         with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
-            return round(float(f.read().strip()) / 1000.0, 1)
+            return round(float(f.read().strip()) / 1000.0, 2)
     except Exception:
-        return None
+        pass
+    out = _run_vcgencmd("measure_temp")
+    m = re.search(r"temp=([0-9.]+)", out)
+    return round(float(m.group(1)), 2) if m else None
+
+def get_rpi_stats():
+    temp = get_cpu_temp()
+    voltage_5v = None
+    voltage_core = None
+    undervoltage = False
+    undervoltage_past = False
+    throttled = False
+
+    adc_out = _run_vcgencmd("pmic_read_adc")
+    if adc_out:
+        m5 = re.search(r"EXT5V_V\s+volt\(\d+\)=([0-9.]+)V", adc_out)
+        if m5:
+            voltage_5v = round(float(m5.group(1)), 3)
+        mc = re.search(r"VDD_CORE_V\s+volt\(\d+\)=([0-9.]+)V", adc_out)
+        if mc:
+            voltage_core = round(float(mc.group(1)), 3)
+
+    if voltage_core is None:
+        v_out = _run_vcgencmd("measure_volts", "core")
+        mv = re.search(r"volt=([0-9.]+)V", v_out)
+        if mv:
+            voltage_core = round(float(mv.group(1)), 3)
+
+    th_out = _run_vcgencmd("get_throttled")
+    mt = re.search(r"throttled=0x([0-9a-fA-F]+)", th_out)
+    if mt:
+        flags = int(mt.group(1), 16)
+        undervoltage = bool(flags & 0x1)
+        throttled = bool(flags & 0x4)
+        undervoltage_past = bool(flags & 0x10000)
+
+    return {
+        "temp": temp,
+        "voltage_5v": voltage_5v,
+        "voltage_core": voltage_core,
+        "undervoltage": undervoltage,
+        "undervoltage_past": undervoltage_past,
+        "throttled": throttled,
+    }
 
 def find_esp32_port():
     ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
@@ -224,14 +278,15 @@ def cleanup(*_):
 
 signal.signal(signal.SIGTERM, lambda *_: (cleanup(), sys.exit(0)))
 
-def temp_loop():
+def stats_loop():
     while not stop_evt.is_set():
-        t = get_cpu_temp()
-        if t is not None:
-            emit({"event": "cpu_temp", "temp": t})
+        st = get_rpi_stats()
+        emit({"event": "rpi_stats", **st})
+        if st["temp"] is not None:
+            emit({"event": "cpu_temp", "temp": st["temp"]})
         stop_evt.wait(2.0)
 
-threading.Thread(target=temp_loop, daemon=True).start()
+threading.Thread(target=stats_loop, daemon=True).start()
 
 emit({
     "event": "ready",
@@ -261,6 +316,8 @@ finally:
 RPI_CAM_CODE = r"""
 import io, os, shutil, subprocess, sys, time
 
+CAM_FPS = 3
+FRAME_INTERVAL = 1.0 / CAM_FPS
 out = sys.stdout.buffer
 
 def write_frame(jpg_bytes):
@@ -280,7 +337,10 @@ def find_yolo_weights():
 def run_picamera2():
     from picamera2 import Picamera2
     picam2 = Picamera2()
-    cfg = picam2.create_preview_configuration(main={"size": (640, 480)})
+    cfg = picam2.create_preview_configuration(
+        main={"size": (640, 480)},
+        controls={"FrameRate": CAM_FPS},
+    )
     picam2.configure(cfg)
 
     cv2 = None
@@ -303,6 +363,7 @@ def run_picamera2():
         picam2.start()
         try:
             while True:
+                t0 = time.monotonic()
                 arr = picam2.capture_array()
                 bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
                 if yolo_model is not None:
@@ -321,7 +382,9 @@ def run_picamera2():
                 ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
                 if ok:
                     write_frame(buf.tobytes())
-                time.sleep(0.01)
+                rem = FRAME_INTERVAL - (time.monotonic() - t0)
+                if rem > 0:
+                    time.sleep(rem)
         finally:
             try:
                 picam2.stop()
@@ -333,8 +396,13 @@ def run_picamera2():
     from picamera2.outputs import FileOutput
 
     class MjpegStream(io.BufferedIOBase):
+        def __init__(self):
+            self.last = 0.0
         def write(self, buf):
-            write_frame(bytes(buf))
+            now = time.monotonic()
+            if now - self.last >= FRAME_INTERVAL:
+                self.last = now
+                write_frame(bytes(buf))
             return len(buf)
 
     picam2.start_recording(MJPEGEncoder(), FileOutput(MjpegStream()))
@@ -354,7 +422,7 @@ def run_cli_cam():
         return False
     proc = subprocess.Popen(
         [bin_name, "-t", "0", "--inline", "--codec", "mjpeg",
-         "--width", "640", "--height", "480", "--framerate", "15",
+         "--width", "640", "--height", "480", "--framerate", str(CAM_FPS),
          "--nopreview", "-o", "-"],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -392,6 +460,7 @@ def run_usb_cam():
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     try:
         while True:
+            t0 = time.monotonic()
             ok, frame = cap.read()
             if not ok:
                 time.sleep(0.1)
@@ -399,7 +468,9 @@ def run_usb_cam():
             ok2, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
             if ok2:
                 write_frame(buf.tobytes())
-            time.sleep(0.03)
+            rem = FRAME_INTERVAL - (time.monotonic() - t0)
+            if rem > 0:
+                time.sleep(rem)
     finally:
         cap.release()
     return True
@@ -576,6 +647,7 @@ class RPiBridge:
         self._direct_url = None
         self._robot_info = None
         self._cpu_temp = None
+        self._rpi_stats = None
         self._error = None
 
         self._proc = None
@@ -621,6 +693,7 @@ class RPiBridge:
                 'transport': 'ssh-wifi' if self._mode == 'ssh' else ('socketio' if self._mode == 'direct' else None),
                 'robot_info': self._robot_info,
                 'cpu_temp': self._cpu_temp,
+                'rpi_stats': self._rpi_stats,
                 'error': self._error,
             }
 
@@ -813,6 +886,20 @@ class RPiBridge:
                     if ev == 'ready':
                         ready_data.update(msg)
                         ready_evt.set()
+                    elif ev == 'rpi_stats':
+                        stats = {
+                            'temp': msg.get('temp'),
+                            'voltage_5v': msg.get('voltage_5v'),
+                            'voltage_core': msg.get('voltage_core'),
+                            'undervoltage': bool(msg.get('undervoltage')),
+                            'undervoltage_past': bool(msg.get('undervoltage_past')),
+                            'throttled': bool(msg.get('throttled')),
+                        }
+                        with self._lock:
+                            self._rpi_stats = stats
+                            if stats['temp'] is not None:
+                                self._cpu_temp = stats['temp']
+                        self._broadcast('rpi_stats', stats)
                     elif ev == 'cpu_temp':
                         t = msg.get('temp')
                         with self._lock:
@@ -832,6 +919,7 @@ class RPiBridge:
                         self._mode = None
                         self._proc = None
                         self._cpu_temp = None
+                        self._rpi_stats = None
                         self._robot_info = None
                 if was_active:
                     self._stop_camera()
@@ -986,6 +1074,7 @@ class RPiBridge:
             self._mode = None
             self._direct_url = None
             self._cpu_temp = None
+            self._rpi_stats = None
             self._robot_info = None
             self._password = ''
         if proc is not None:

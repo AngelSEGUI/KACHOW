@@ -326,6 +326,35 @@ document.addEventListener('DOMContentLoaded', () => {
     const c = S.cpu;
     $('#st-cpu').textContent = c == null ? '—' : c.toFixed(1) + ' °C';
     $('#chip-cpu').dataset.state = c == null ? 'idle' : c >= 80 ? 'err' : c >= 70 ? 'warn' : 'ok';
+    $('#chip-cpu').title = c == null
+      ? 'Température CPU de la Raspberry Pi'
+      : 'Température CPU RPi : ' + c.toFixed(2) + ' °C' + (S.throttled ? ' (bridage thermique/alim actif !)' : '');
+
+    const v5 = S.voltage5v;
+    const vc = S.voltageCore;
+    const voltChip = $('#chip-volt');
+    const stVolt = $('#st-volt');
+    let voltDetail = '—';
+    if (v5 != null) {
+      stVolt.textContent = v5.toFixed(2) + ' V';
+      voltChip.dataset.state = (S.undervoltage || v5 < 4.75 || v5 > 5.35)
+        ? 'err'
+        : (S.undervoltagePast || v5 < 4.90 || v5 > 5.25) ? 'warn' : 'ok';
+      voltDetail = v5.toFixed(3) + ' V (5V EXT)' + (vc != null ? ' · Core ' + vc.toFixed(3) + ' V' : '');
+      if (S.undervoltage) voltDetail += ' · SOUS-TENSION !';
+      else if (S.undervoltagePast) voltDetail += ' · sous-tension détectée';
+      voltChip.title = 'Tension reçue par la RPi : ' + voltDetail;
+    } else if (vc != null) {
+      stVolt.textContent = vc.toFixed(3) + ' V';
+      voltChip.dataset.state = S.undervoltage ? 'err' : (S.undervoltagePast ? 'warn' : 'ok');
+      voltDetail = vc.toFixed(3) + ' V (Core — pas de sonde 5V sur ce modèle)';
+      if (S.undervoltage) voltDetail += ' · SOUS-TENSION !';
+      voltChip.title = 'Tension RPi : ' + voltDetail;
+    } else {
+      stVolt.textContent = '—';
+      voltChip.dataset.state = 'idle';
+      voltChip.title = "Tension d'alimentation reçue par la Raspberry Pi";
+    }
 
     $('#st-cam').textContent = S.camera === 'live' ? 'Live' : S.camera === 'wait' ? '…' : 'Off';
     $('#chip-cam').dataset.state = S.camera === 'live' ? 'ok' : S.camera === 'wait' ? 'warn' : 'idle';
@@ -343,6 +372,8 @@ document.addEventListener('DOMContentLoaded', () => {
     $('#sensor-src').textContent = 'source : ' + (robot ? (S.telemetry ? 'télémétrie robot' : 'odométrie estimée') : 'simulateur');
     $('#kv-rpi').textContent = target;
     $('#kv-status').textContent = connLabel;
+    $('#kv-cpu').textContent = c == null ? '—' : c.toFixed(2) + ' °C' + (S.throttled ? ' (throttled)' : '');
+    $('#kv-volt').textContent = voltDetail;
     $('#kv-mode').textContent = robot ? 'Robot réel (Wi-Fi → RPi → ESP32)' : 'Démo (simulateur local)';
     $('#kv-transport').textContent = robot ? (S.transport || 'Wi-Fi') : '—';
   }

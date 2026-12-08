@@ -43,8 +43,11 @@
       <div class="chip" id="chip-batt" title="Batterie LiPo 3S (nécessite la télémétrie)">
         <span class="batt"><i id="batt-fill"></i></span><b id="st-batt">—</b>
       </div>
-      <div class="chip" id="chip-cpu" title="Température CPU de la Raspberry Pi 5">
+      <div class="chip" id="chip-cpu" title="Température CPU de la Raspberry Pi">
         <span class="chip-label">CPU</span><b id="st-cpu">—</b>
+      </div>
+      <div class="chip" id="chip-volt" title="Tension d'alimentation reçue par la Raspberry Pi">
+        <span class="dot"></span><span class="chip-label">Alim</span><b id="st-volt">—</b>
       </div>
       <div class="chip" id="chip-cam" title="Flux caméra">
         <span class="dot"></span><span class="chip-label">Caméra</span><b id="st-cam">—</b>
@@ -353,6 +356,8 @@
               <dt>Raspberry Pi cible</dt><dd id="kv-rpi">—</dd>
               <dt>État de liaison</dt><dd id="kv-status">—</dd>
               <dt>Transport</dt><dd id="kv-transport">—</dd>
+              <dt>Température CPU</dt><dd id="kv-cpu">—</dd>
+              <dt>Tension reçue (RPi)</dt><dd id="kv-volt">—</dd>
               <dt>Mode</dt><dd id="kv-mode">—</dd>
               <dt>Page ouverte depuis</dt><dd id="kv-url">—</dd>
             </dl>

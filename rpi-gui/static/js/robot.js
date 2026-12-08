@@ -116,6 +116,11 @@
     robotInfo: null,
     transport: '—',
     cpu: null,
+    voltage5v: null,       // V (EXT5V_V sur RPi 5)
+    voltageCore: null,     // V (VDD_CORE_V / core)
+    undervoltage: false,
+    undervoltagePast: false,
+    throttled: false,
     battery: null,         // %
     camera: 'off',         // 'live' | 'off'
     cmd: 'stop',
@@ -156,10 +161,46 @@
     evtSource = null;
   }
 
+  function applyRpiStats(d) {
+    if (!d) return;
+    const prevUnder = state.undervoltage;
+    if (typeof d.temp === 'number') state.cpu = d.temp;
+    if (typeof d.voltage_5v === 'number') state.voltage5v = d.voltage_5v;
+    if (typeof d.voltage_core === 'number') state.voltageCore = d.voltage_core;
+    if (d.undervoltage != null) state.undervoltage = !!d.undervoltage;
+    if (d.undervoltage_past != null) state.undervoltagePast = !!d.undervoltage_past;
+    if (d.throttled != null) state.throttled = !!d.throttled;
+    if (state.undervoltage && !prevUnder) {
+      const v = state.voltage5v != null ? ' (' + state.voltage5v.toFixed(3) + ' V)' : '';
+      emit('log', { lvl: 'err', msg: 'Sous-tension détectée sur la Raspberry Pi' + v + ' — vérifiez la batterie / l\'alimentation 5V.' });
+    }
+  }
+
+  function clearRpiStats() {
+    state.cpu = null;
+    state.voltage5v = null;
+    state.voltageCore = null;
+    state.undervoltage = false;
+    state.undervoltagePast = false;
+    state.throttled = false;
+  }
+
   function openBridgeSSE() {
     teardownSSE();
     if (typeof window.EventSource !== 'function') return;
     evtSource = new EventSource('/api/bridge/events');
+    evtSource.addEventListener('state', e => {
+      try {
+        const d = JSON.parse(e.data);
+        if (d && d.rpi_stats) { applyRpiStats(d.rpi_stats); emit('status'); }
+      } catch (_) { /* rien */ }
+    });
+    evtSource.addEventListener('rpi_stats', e => {
+      try {
+        applyRpiStats(JSON.parse(e.data));
+        emit('status');
+      } catch (_) { /* rien */ }
+    });
     evtSource.addEventListener('cpu_temp', e => {
       try {
         const d = JSON.parse(e.data);
@@ -180,7 +221,7 @@
         state.connected = false;
         state.linkKind = null;
         state.connState = 'disconnected';
-        state.cpu = null;
+        clearRpiStats();
         state.robotInfo = null;
         setMode('demo');
         if (wasConnected && !manualDisconnect) {
@@ -251,7 +292,7 @@
     socket.on('disconnect', () => {
       const wasConnected = state.connected;
       state.connected = false;
-      state.cpu = null;
+      clearRpiStats();
       state.robotInfo = null;
       state.connState = 'disconnected';
       setMode('demo');
@@ -276,6 +317,7 @@
       state.robotInfo = d;
       emit('status');
     });
+    socket.on('rpi_stats', d => { applyRpiStats(d); emit('status'); });
     socket.on('cpu_temp', d => { state.cpu = d && typeof d.temp === 'number' ? d.temp : null; emit('status'); });
     socket.on('telemetry', d => {
       if (!d) return;
@@ -424,7 +466,7 @@
     state.connected = false;
     state.linkKind = null;
     state.connState = 'disconnected';
-    state.cpu = null;
+    clearRpiStats();
     state.robotInfo = null;
     state.lastError = null;
     state.needPassword = false;
@@ -791,7 +833,8 @@
               state.linkKind = 'bridge';
               state.connState = 'connected';
               state.robotInfo = st.robot_info || null;
-              state.cpu = st.cpu_temp != null ? st.cpu_temp : null;
+              if (st.rpi_stats) applyRpiStats(st.rpi_stats);
+              else state.cpu = st.cpu_temp != null ? st.cpu_temp : null;
               state.transport = 'Wi-Fi SSH (sans code RPi)';
               openBridgeSSE();
               setMode('robot');

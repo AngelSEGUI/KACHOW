@@ -1,4 +1,7 @@
 import os
+import re
+import shutil
+import subprocess
 import time
 import serial
 import glob
@@ -35,20 +38,76 @@ def add_cors_headers(response):
     response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
     return response
 
-# --- Helper: Get Raspberry Pi CPU Temperature ---
+# --- Helper: Get Raspberry Pi CPU Temperature & Precise Voltage ---
+VCGENCMD = shutil.which("vcgencmd") or ("/usr/bin/vcgencmd" if os.path.exists("/usr/bin/vcgencmd") else None)
+
+def _run_vcgencmd(*args):
+    if not VCGENCMD:
+        return ""
+    try:
+        r = subprocess.run([VCGENCMD, *args], capture_output=True, text=True, timeout=1.5)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
 def get_cpu_temp():
     try:
         with open("/sys/class/thermal/thermal_zone0/temp", "r") as f:
             temp_raw = float(f.read().strip())
-            return round(temp_raw / 1000.0, 1)
+            return round(temp_raw / 1000.0, 2)
     except Exception:
-        return 0.0
+        pass
+    out = _run_vcgencmd("measure_temp")
+    m = re.search(r"temp=([0-9.]+)", out)
+    return round(float(m.group(1)), 2) if m else None
+
+def get_rpi_stats():
+    temp = get_cpu_temp()
+    voltage_5v = None
+    voltage_core = None
+    undervoltage = False
+    undervoltage_past = False
+    throttled = False
+
+    adc_out = _run_vcgencmd("pmic_read_adc")
+    if adc_out:
+        m5 = re.search(r"EXT5V_V\s+volt\(\d+\)=([0-9.]+)V", adc_out)
+        if m5:
+            voltage_5v = round(float(m5.group(1)), 3)
+        mc = re.search(r"VDD_CORE_V\s+volt\(\d+\)=([0-9.]+)V", adc_out)
+        if mc:
+            voltage_core = round(float(mc.group(1)), 3)
+
+    if voltage_core is None:
+        v_out = _run_vcgencmd("measure_volts", "core")
+        mv = re.search(r"volt=([0-9.]+)V", v_out)
+        if mv:
+            voltage_core = round(float(mv.group(1)), 3)
+
+    th_out = _run_vcgencmd("get_throttled")
+    mt = re.search(r"throttled=0x([0-9a-fA-F]+)", th_out)
+    if mt:
+        flags = int(mt.group(1), 16)
+        undervoltage = bool(flags & 0x1)
+        throttled = bool(flags & 0x4)
+        undervoltage_past = bool(flags & 0x10000)
+
+    return {
+        'temp': temp,
+        'voltage_5v': voltage_5v,
+        'voltage_core': voltage_core,
+        'undervoltage': undervoltage,
+        'undervoltage_past': undervoltage_past,
+        'throttled': throttled,
+    }
 
 def temp_broadcaster():
-    """Background task sending CPU temperature every 2 seconds."""
+    """Background task sending CPU temperature and voltage every 2 seconds."""
     while True:
-        temp = get_cpu_temp()
-        socketio.emit('cpu_temp', {'temp': temp})
+        stats = get_rpi_stats()
+        socketio.emit('rpi_stats', stats)
+        if stats['temp'] is not None:
+            socketio.emit('cpu_temp', {'temp': stats['temp']})
         time.sleep(2)
 
 # Start background thread for CPU temperature telemetry
@@ -96,14 +155,20 @@ else:
     print("[WARNING] No ESP32 detected on USB ports. Running in dry-run mode.")
 
 # --- Camera Module 3 Setup ---
+CAM_FPS = 3
+FRAME_INTERVAL = 1.0 / CAM_FPS
+
 picam2 = None
 if camera_available:
     try:
         picam2 = Picamera2()
-        camera_config = picam2.create_preview_configuration(main={"size": (640, 480)})
+        camera_config = picam2.create_preview_configuration(
+            main={"size": (640, 480)},
+            controls={"FrameRate": CAM_FPS},
+        )
         picam2.configure(camera_config)
         picam2.start()
-        print("[INFO] Camera Module 3 (IMX708) initialized successfully.")
+        print(f"[INFO] Camera Module 3 (IMX708) initialized successfully at {CAM_FPS} FPS.")
     except Exception as e:
         print(f"[ERROR] Failed to initialize Camera Module 3: {e}")
         picam2 = None
@@ -113,6 +178,7 @@ def generate_camera_frames():
     while True:
         if picam2:
             try:
+                t0 = time.monotonic()
                 frame_array = picam2.capture_array()
                 frame_bgr = cv2.cvtColor(frame_array, cv2.COLOR_RGB2BGR)
 
@@ -139,7 +205,9 @@ def generate_camera_frames():
                 yield (b'--frame\r\n'
                        b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
                 
-                time.sleep(0.01)
+                rem = FRAME_INTERVAL - (time.monotonic() - t0)
+                if rem > 0:
+                    time.sleep(rem)
             except Exception as e:
                 print(f"[ERROR] Camera/YOLO frame error: {e}")
                 time.sleep(0.1)
@@ -160,12 +228,14 @@ def video_feed():
 
 @app.route('/api/status')
 def api_status():
+    stats = get_rpi_stats()
     return jsonify({
         'ok': True,
         'esp32': bool(ser and ser.is_open),
         'camera': bool(picam2),
         'yolo': bool(yolo_available),
-        'cpu_temp': get_cpu_temp(),
+        'cpu_temp': stats['temp'],
+        'rpi_stats': stats,
     })
 
 @socketio.on('connect')
@@ -175,6 +245,10 @@ def handle_connect():
         'camera': bool(picam2),
         'yolo': bool(yolo_available),
     })
+    stats = get_rpi_stats()
+    socketio.emit('rpi_stats', stats)
+    if stats['temp'] is not None:
+        socketio.emit('cpu_temp', {'temp': stats['temp']})
 
 def send_command(cmd_char):
     global ser
